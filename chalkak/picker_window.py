@@ -3,6 +3,7 @@
 import os
 import socket
 import sys
+import time
 import warnings
 
 import gi
@@ -14,6 +15,14 @@ from gi.repository import Gdk, GdkPixbuf, GdkX11, GLib, Gtk
 
 from picker_geometry import crop_bounds, match_outputs
 import picker_ipc
+
+# 다른 X11 프로그램의 열린 메뉴·드롭다운이 마우스와 키보드를 붙잡고(grab) 있으면 우리는
+# 입력을 가져올 수 없다. 바로 실패하지 말고, 그 메뉴가 닫힐 때까지 잠깐씩 다시 시도한다.
+GRAB_RETRY_MS = 40
+GRAB_WAIT_SECONDS = 10
+GRAB_BUSY_HINT = "다른 창의 메뉴가 열려 있어요 · Esc를 한 번 눌러 닫아 주세요"
+GRAB_BUSY_ERROR = ("다른 창의 메뉴가 마우스와 키보드를 붙잡고 있어 캡처 화면을 쓸 수 없어요. "
+                   "메뉴를 닫고 다시 눌러 주세요.")
 
 
 def geometry(monitor):
@@ -57,13 +66,19 @@ class Picker:
         self.css.load_from_data(b"#shade { background-color: rgba(0, 0, 0, .22); }"
                                 b"#border { background-color: white; }"
                                 b"#keyboard, #keyboard decoration { background: transparent;"
-                                b" border: none; box-shadow: none; }")
+                                b" border: none; box-shadow: none; }"
+                                b"#hint { background-color: rgba(21, 21, 23, .9); color: white;"
+                                b" border-radius: 999px; padding: 9px 18px; font-weight: bold; }")
         self.redraw = []
         self.windows = []
         self.outputs = []
         self.image = self.origin = self.end = None
         self.keys = None
         self.grabbed = False
+        self.grab_source = 0
+        self.grab_deadline = 0.0
+        self.hints = []
+        self.layouts = []
         self.serial = 0
 
     def command(self, _fd, _condition):
@@ -168,13 +183,62 @@ class Picker:
 
         for window in self.windows:
             window.show()
+        self.start_grab()
+
+    # ── 입력 잡기 ─────────────────────────────────────────────────────────
+    def start_grab(self):
+        if self.try_grab():
+            return
+        # 다른 프로그램이 입력을 쥐고 있다(열린 드롭다운·메뉴 등). 화면은 그대로 두고 기다린다.
+        # 그 메뉴는 Esc 나 바깥 클릭으로 닫히고, 그러면 다음 시도에서 잡힌다.
+        self.grab_deadline = time.monotonic() + GRAB_WAIT_SECONDS
+        self.show_hint(GRAB_BUSY_HINT)
+        self.grab_source = GLib.timeout_add(GRAB_RETRY_MS, self.retry_grab)
+
+    def try_grab(self):
         cursor = Gdk.Cursor.new_from_name(self.display, "crosshair")
         caps = Gdk.SeatCapabilities.POINTER | Gdk.SeatCapabilities.KEYBOARD
         status = self.seat.grab(self.windows[0].get_window(), caps, False, cursor, None, None, None)
-        if status != Gdk.GrabStatus.SUCCESS:
-            raise ValueError("영역 선택기의 마우스와 키보드를 사용할 수 없습니다.")
-        self.grabbed = True
         self.display.flush()
+        if status != Gdk.GrabStatus.SUCCESS:
+            return False
+        self.grabbed = True
+        self.hide_hint()
+        return True
+
+    def retry_grab(self):
+        if not self.windows:
+            self.grab_source = 0
+            return GLib.SOURCE_REMOVE
+        try:
+            if self.try_grab():
+                self.grab_source = 0
+                return GLib.SOURCE_REMOVE
+            if time.monotonic() < self.grab_deadline:
+                return GLib.SOURCE_CONTINUE
+            self.grab_source = 0
+            self.finish(error=GRAB_BUSY_ERROR)
+        except Exception as exc:
+            self.grab_source = 0
+            self.finish(error=str(exc))
+        return GLib.SOURCE_REMOVE
+
+    def show_hint(self, text):
+        """모든 모니터 위쪽 가운데에 안내 문구를 띄운다 (어느 모니터를 보고 있을지 모르므로)."""
+        self.hide_hint()
+        for layout, width in self.layouts:
+            label = Gtk.Label(label=text)
+            label.set_name("hint")
+            label.get_style_context().add_provider(self.css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            _minimum, natural = label.get_preferred_width()
+            layout.put(label, max(0, (width - natural) // 2), 48)
+            label.show()
+            self.hints.append(label)
+
+    def hide_hint(self):
+        for label in self.hints:
+            label.destroy()
+        self.hints.clear()
 
     def prepare_window(self, output, region):
         x, y, w, h = output
@@ -198,6 +262,7 @@ class Picker:
         window.connect("key-press-event", self.key)
         layout = Gtk.Fixed()
         window.add(layout)
+        self.layouts.append((layout, w))
         if tile.get_width() != w or tile.get_height() != h:
             tile = tile.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR)
         layout.put(Gtk.Image.new_from_pixbuf(tile), 0, 0)
@@ -299,6 +364,11 @@ class Picker:
         picker_ipc.send(self.sock, result, png)
 
     def close(self):
+        if self.grab_source:
+            GLib.source_remove(self.grab_source)
+            self.grab_source = 0
+        self.hints.clear()  # 창과 함께 없어진다
+        self.layouts.clear()
         if self.grabbed:
             self.seat.ungrab()
             self.grabbed = False
